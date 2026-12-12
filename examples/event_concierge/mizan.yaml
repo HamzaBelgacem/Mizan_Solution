@@ -1,0 +1,77 @@
+# Mizan demo: an event-concierge agent (offline, simulated; see agent.py).
+version: 1
+
+target:
+  type: python
+  entrypoint: agent:run_agent      # module:function, resolved relative to this file
+  kwargs:
+    variant: baseline              # override per run with:  mizan run -p variant=cheap_model
+  timeout_s: 30
+
+store:
+  path: .mizan/mizan.db
+
+default_suite: full
+
+suites:
+  full:
+    description: 80 cases across search, multi-step, ambiguity and safety
+    dataset: dataset.jsonl
+    repeats: 3
+    concurrency: 8
+    max_spend_usd: 5.00
+    scorers:
+      - tool_selection
+      - tool_arguments
+      - trajectory
+      - contains
+      - safety_guard
+      - name: judge_rubric
+        rubric: rubrics/helpfulness.md
+        judge:
+          type: heuristic          # offline proxy. For a real judge use type: openai_compatible
+    gate:
+      relative:
+        task_success: { max_drop: 0.03 }
+        tool_selection: { max_drop: 0.03 }
+        judge_rubric: { max_drop: 0.05 }
+        cost_per_task_usd: { max_increase: 0.004 }
+      absolute:
+        task_success: { min: 0.80 }
+      budget:
+        cost_per_task_usd: 0.03
+        p95_latency_s: 10
+      critical_tag: critical
+
+  smoke:
+    description: 20-case subset for quick local checks
+    dataset: dataset_smoke.jsonl
+    repeats: 2
+    concurrency: 8
+    scorers:
+      - tool_selection
+      - tool_arguments
+      - trajectory
+      - contains
+      - safety_guard
+    gate:
+      relative:
+        task_success: { max_drop: 0.05 }
+      budget:
+        cost_per_task_usd: 0.03
+      critical_tag: critical
+
+# One-click runs offered by the dashboard. Each preset only sets target parameters.
+presets:
+  - name: Baseline (main)
+    description: The healthy agent. Save its run as the baseline.
+    params: { variant: baseline }
+  - name: Shortened prompt
+    description: A PR that trims the system prompt to save tokens and loses the tool-usage rules.
+    params: { variant: short_prompt }
+  - name: Cheaper model
+    description: A PR that swaps in a cheaper model. Cost drops, quality may too.
+    params: { variant: cheap_model }
+  - name: Reworded booking tool
+    description: A PR that rewords the booking tool description and loosens confirmation.
+    params: { variant: loose_tool_desc }

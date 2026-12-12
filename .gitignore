@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Mizan run stores and judge caches (generated)
+.mizan/
+.mizan-baseline/
+mizan-run.json
+mizan-comment.md
+
+# Frontend
+frontend/node_modules/
+
+# NOTE: src/mizan/web (the built dashboard) is committed on purpose so that
+# `pip install` works without Node. Rebuild it with `npm run build` in frontend/.
+
+.DS_Store

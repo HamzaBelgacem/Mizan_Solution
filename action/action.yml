@@ -1,0 +1,148 @@
+name: Mizan
+description: Run a Mizan eval suite on a pull request and gate the merge on quality, cost and latency.
+author: Hamza
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  config:
+    description: Path to mizan.yaml
+    default: mizan.yaml
+  suite:
+    description: Suite name (optional if the config sets default_suite)
+    default: ""
+  params:
+    description: Newline-separated key=value target parameters
+    default: ""
+  strict:
+    description: Treat warnings as failures
+    default: "false"
+  comment:
+    description: Post or update a pull request comment
+    default: "true"
+  python-version:
+    description: Python version
+    default: "3.11"
+  baseline-artifact:
+    description: Artifact name that holds the baseline run from the default branch
+    default: mizan-baseline
+  workflow-file:
+    description: Workflow file that produces the baseline (used to find the latest default-branch run)
+    default: mizan.yml
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Mizan
+      shell: bash
+      run: python -m pip install --quiet "${{ github.action_path }}/.."
+
+    - name: Fetch baseline from the default branch
+      if: github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        WORKFLOW: ${{ inputs.workflow-file }}
+        ARTIFACT: ${{ inputs.baseline-artifact }}
+        BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        run_id=$(gh run list --workflow "$WORKFLOW" --branch "$BRANCH" --status success \
+          --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)
+        if [ -n "$run_id" ]; then
+          gh run download "$run_id" -n "$ARTIFACT" -D .mizan-baseline 2>/dev/null || true
+        fi
+        if [ -f .mizan-baseline/baseline.json ]; then
+          echo "Using baseline from run $run_id"
+        else
+          echo "No baseline artifact found; relative rules will be skipped."
+        fi
+
+    - name: Run suite
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        SUITE: ${{ inputs.suite }}
+        PARAMS: ${{ inputs.params }}
+      run: |
+        args=()
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=(-p "$line")
+        done <<< "$PARAMS"
+        suite_args=()
+        [ -n "$SUITE" ] && suite_args=(-s "$SUITE")
+        mizan run -c "$CONFIG" "${suite_args[@]}" "${args[@]}" --label "${GITHUB_SHA::7}" -o mizan-run.json
+
+    - name: Compare with baseline and apply the gate
+      id: gate
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        SUITE: ${{ inputs.suite }}
+        STRICT: ${{ inputs.strict }}
+      run: |
+        suite_args=()
+        [ -n "$SUITE" ] && suite_args=(-s "$SUITE")
+        base=(--base none)
+        [ -f .mizan-baseline/baseline.json ] && base=(--base .mizan-baseline/baseline.json)
+        strict=()
+        [ "$STRICT" = "true" ] && strict=(--strict)
+        set +e
+        mizan compare -c "$CONFIG" "${suite_args[@]}" "${base[@]}" --head mizan-run.json \
+          --format markdown -o mizan-comment.md "${strict[@]}"
+        code=$?
+        set -e
+        echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+        [ -f mizan-comment.md ] && cat mizan-comment.md >> "$GITHUB_STEP_SUMMARY"
+        exit 0
+
+    - name: Post pull request comment
+      if: github.event_name == 'pull_request' && inputs.comment == 'true'
+      continue-on-error: true   # fork PRs get a read-only token and cannot comment
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const body = fs.readFileSync('mizan-comment.md', 'utf8');
+          const marker = '<!-- mizan-comment -->';
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+          const existing = comments.find(c => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Upload run artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: mizan-run
+        path: |
+          mizan-run.json
+          mizan-comment.md
+
+    - name: Save baseline (default branch only)
+      if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+      shell: bash
+      run: cp mizan-run.json baseline.json
+
+    - name: Upload baseline artifact
+      if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.baseline-artifact }}
+        path: baseline.json
+
+    - name: Fail the job if the gate failed
+      if: steps.gate.outputs.exit_code != '0'
+      shell: bash
+      run: |
+        echo "Mizan gate failed (exit code ${{ steps.gate.outputs.exit_code }})."
+        exit 1
